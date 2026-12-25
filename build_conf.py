@@ -8,6 +8,9 @@ OUTPUT_FILE = "lazy_group_chain.conf"
 # 若以后新增多种前缀，可用 | 分隔，例如 "静态-|落地-"
 EXCLUDE_REGEX = "静态-"
 
+# 将默认选项为 PROXY 的 select 策略组改为默认选择 🏠 链式出口
+DEFAULT_PROXY_TO_CHAIN = True
+
 # 可选：在 ⛓️ 链式前置 和区域测速组中顺便排除机场提示节点（需要时取消下一行注释）
 # EXTRA_EXCLUDE_REGEX = "剩余流量|到期|官网|套餐|重置|过期"
 EXTRA_EXCLUDE_REGEX = ""
@@ -104,12 +107,46 @@ def transform(text: str) -> str:
             name, rhs = line.split("=", 1)
             rhs_s = rhs.strip()
 
-            # 原有 select 业务组：将 🏠 链式出口 插入第 2 位（跳过自带正则的 select 组）
+            # 原有 select 业务组：将 🏠 链式出口 插入第 2 位，并将默认 PROXY 改为默认 🏠 链式出口
             if rhs_s.lower().startswith("select,") and "policy-regex-filter=" not in rhs_s:
                 _, rest = rhs_s.split(",", 1)
                 parts = [p.strip() for p in rest.split(",")]
+                orig_policies = [p for p in parts if p and "=" not in p]
                 if "🏠 链式出口" not in parts:
                     parts.insert(1, "🏠 链式出口")
+
+                if DEFAULT_PROXY_TO_CHAIN:
+                    has_select_name = False
+                    for idx, part in enumerate(parts):
+                        m = re.match(r"^policy-select-name\s*=\s*(.+)$", part, re.IGNORECASE)
+                        if m:
+                            has_select_name = True
+                            if m.group(1).strip().lower() == "proxy":
+                                parts[idx] = "policy-select-name=🏠 链式出口"
+
+                    # 兼容上游后续若移除 policy-select-name、仅用 select=索引 或首位策略为 PROXY 的情况
+                    if not has_select_name:
+                        select_idx_match = next(
+                            (
+                                re.match(r"^select\s*=\s*(\d+)$", p, re.IGNORECASE)
+                                for p in parts
+                                if re.match(r"^select\s*=\s*\d+$", p, re.IGNORECASE)
+                            ),
+                            None,
+                        )
+                        target_idx = int(select_idx_match.group(1)) if select_idx_match else 0
+                        if (
+                            0 <= target_idx < len(orig_policies)
+                            and orig_policies[target_idx].lower() == "proxy"
+                        ):
+                            if select_idx_match:
+                                parts = [
+                                    p
+                                    for p in parts
+                                    if not re.match(r"^select\s*=\s*\d+$", p, re.IGNORECASE)
+                                ]
+                            parts.append("policy-select-name=🏠 链式出口")
+
                 out.append(f"{name.strip()} = select,{','.join(parts)}")
             # 所有带正则筛选的分组：统一排除落地节点（及可选的提示节点）
             elif "policy-regex-filter=" in rhs_s and excl:
