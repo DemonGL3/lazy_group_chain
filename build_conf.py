@@ -4,14 +4,25 @@ import urllib.request
 UPSTREAM_URL = "https://johnshall.github.io/Shadowrocket-ADBlock-Rules-Forever/lazy_group.conf"
 OUTPUT_FILE = "lazy_group_chain.conf"
 
-# 根据本地实际节点调整这两项（添加 SOCKS-美国 后改成 "SOCKS-日本,SOCKS-美国"）
-LANDING_NODES = "SOCKS-日本共享17"
-EXCLUDE_REGEX = "SOCKS-"  # 排除所有以 SOCKS- 开头的落地节点，防循环依赖
+# 1. 本地节点分组名称（须与 Shadowrocket 首页分组名一致，避免与“🏠 链式出口”同名）
+LOCAL_EXIT_GROUP = "本地节点"
+# True = 带 use=true 展开组内全部节点；若导入后 🏠 链式出口 为空，改为 False 再试
+EXPAND_LOCAL_GROUP = True
+
+# 2. 本地落地节点统一前缀（用 | 分隔，用于从 ⛓️ 链式前置 和区域测速组中排除）
+# 注意：使用“静态-”（含连字符），一般不会误伤名字里仅含“静态IP/静态住宅”的普通机场节点
+EXCLUDE_REGEX = "静态-"
+
+# 可选：顺便过滤常见机场提示节点（如需要，取消下面这行的注释）
+# EXTRA_EXCLUDE_REGEX = "剩余流量|到期|官网|套餐|重置|过期"
+EXTRA_EXCLUDE_REGEX = ""
+
 
 def fetch_upstream(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.read().decode("utf-8")
+
 
 def move_google_before_ai(rule_lines: list[str]) -> list[str]:
     ai_idx = -1
@@ -34,11 +45,13 @@ def move_google_before_ai(rule_lines: list[str]) -> list[str]:
         rule_lines.insert(ai_idx, google_line)
     return rule_lines
 
+
 def transform(text: str) -> str:
-    # 校验上游内容完整，避免抓到错误页面覆盖旧配置
     for sec in ("[General]", "[Proxy Group]", "[Rule]"):
         if sec not in text:
             raise ValueError(f"上游配置缺少 {sec} 段，中止本次更新")
+
+    excl = "|".join(part for part in (EXCLUDE_REGEX.strip(), EXTRA_EXCLUDE_REGEX.strip()) if part)
 
     lines = text.splitlines()
     out: list[str] = []
@@ -61,7 +74,6 @@ def transform(text: str) -> str:
     for line in lines:
         stripped = line.strip()
 
-        # 检测段落切换
         if stripped.startswith("[") and stripped.endswith("]"):
             if section == "[General]":
                 flush_general()
@@ -71,12 +83,16 @@ def transform(text: str) -> str:
             section = stripped
             out.append(line)
 
-            # 在 [Proxy Group] 最顶部插入链式组
             if section == "[Proxy Group]":
-                out.append(
-                    f"⛓️ 链式前置 = select,policy-regex-filter=^((?!({EXCLUDE_REGEX})).)*$"
-                )
-                out.append(f"🏠 链式出口 = select,{LANDING_NODES}")
+                if excl:
+                    out.append(f"⛓️ 链式前置 = select,policy-regex-filter=^((?!({excl})).)*$")
+                else:
+                    out.append("⛓️ 链式前置 = select,policy-regex-filter=.*")
+
+                exit_line = f"🏠 链式出口 = select,{LOCAL_EXIT_GROUP}"
+                if EXPAND_LOCAL_GROUP:
+                    exit_line += ",use=true"
+                out.append(exit_line)
             continue
 
         if section == "[General]":
@@ -95,15 +111,15 @@ def transform(text: str) -> str:
             name, rhs = line.split("=", 1)
             rhs_s = rhs.strip()
 
-            # 原有 select 分组：把「🏠 链式出口」插入第 2 位（避开带正则筛选的 select 组）
+            # 原有 select 业务组：把 🏠 链式出口 插入第 2 位（跳过自带正则的 select 组）
             if rhs_s.lower().startswith("select,") and "policy-regex-filter=" not in rhs_s:
                 _, rest = rhs_s.split(",", 1)
                 parts = [p.strip() for p in rest.split(",")]
                 if "🏠 链式出口" not in parts:
                     parts.insert(1, "🏠 链式出口")
                 out.append(f"{name.strip()} = select,{','.join(parts)}")
-            # 区域测速组：排除 SOCKS- 落地节点，防止循环依赖
-            elif "policy-regex-filter=" in rhs_s:
+            # 所有带正则筛选的分组：统一排除落地节点（及可选的提示节点）
+            elif "policy-regex-filter=" in rhs_s and excl:
                 prefix, filt = rhs_s.split("policy-regex-filter=", 1)
                 split_filt = re.split(
                     r"(?=,(?:interval|timeout|tolerance|url|select|policy-select-name|use)=)",
@@ -112,8 +128,9 @@ def transform(text: str) -> str:
                 )
                 regex_part = split_filt[0].strip()
                 tail = split_filt[1] if len(split_filt) > 1 else ""
-                if regex_part and EXCLUDE_REGEX not in regex_part and not regex_part.startswith("(?=.*("):
-                    regex_part = f"(?=.*({regex_part}))^((?!({EXCLUDE_REGEX})).)*$"
+                already_excluded = bool(EXCLUDE_REGEX) and EXCLUDE_REGEX in regex_part
+                if regex_part and not already_excluded and not regex_part.startswith("(?=.*("):
+                    regex_part = f"(?=.*({regex_part}))^((?!({excl})).)*$"
                 out.append(f"{name.strip()} = {prefix}policy-regex-filter={regex_part}{tail}")
             else:
                 out.append(line)
@@ -131,6 +148,7 @@ def transform(text: str) -> str:
         flush_rules()
 
     return "\n".join(out) + "\n"
+
 
 if __name__ == "__main__":
     raw = fetch_upstream(UPSTREAM_URL)
